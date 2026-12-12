@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -29,6 +30,17 @@ type Client struct {
 	Label           string        // optional label for log lines (e.g. "planner", "synthesizer")
 	Dir             string        // optional working directory for the claude process ("" = inherit)
 	Env             []string      // optional extra KEY=VALUE pairs appended to the inherited environment
+	// Environ, when not nil, is the whole environment the CLI starts from in
+	// place of this process's; Env is still appended to it.
+	Environ []string
+	// Bin is the CLI to run; "" finds claude or claude-code in PATH.
+	Bin string
+	// AddDirs are directories beside Dir the session may use (--add-dir).
+	AddDirs []string
+	// SettingSources limits the settings the CLI loads (--setting-sources):
+	// "project,local" leaves out the user's own settings, hooks, plugins,
+	// and skills. "" loads every source.
+	SettingSources string
 	// PrepareCommand can place the CLI in a caller-owned process scope before
 	// it starts. It must leave the configured cancellation behavior intact.
 	PrepareCommand func(context.Context, *exec.Cmd) error
@@ -43,71 +55,19 @@ func (c *Client) Generate(ctx context.Context, prompt, systemPrompt string) (str
 		defer cancel()
 	}
 
-	bin, err := FindExecutable()
+	label := c.label()
+	bin, err := c.executable()
 	if err != nil {
 		return "", err
 	}
-
-	label := c.Label
-	if label == "" {
-		label = "claudellm"
-	}
-
-	// The prompt goes in on stdin, not argv: a job prompt carrying a full
-	// item feed can run to megabytes, past the OS ARG_MAX, and `claude -p`
-	// with no positional prompt reads it from stdin.
-	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"}
-	if c.Model != "" {
-		args = append(args, "--model", c.Model)
-	}
-	if c.Effort != "" {
-		args = append(args, "--effort", c.Effort)
-	}
-	if strings.TrimSpace(systemPrompt) != "" {
-		args = append(args, "--system-prompt", strings.TrimSpace(systemPrompt))
-	}
-	if strings.TrimSpace(c.MCPConfigPath) != "" {
-		args = append(args, "--mcp-config", strings.TrimSpace(c.MCPConfigPath))
-	}
-	if c.StrictMCPConfig {
-		args = append(args, "--strict-mcp-config")
-	}
-	if strings.TrimSpace(c.AllowedTools) != "" {
-		args = append(args, "--allowedTools", strings.TrimSpace(c.AllowedTools))
-	}
-	if c.Tools != nil {
-		toolsArg := ""
-		if len(c.Tools) > 0 {
-			toolsArg = strings.Join(c.Tools, ",")
-		}
-		args = append(args, "--tools", toolsArg)
-	}
-	if len(c.DisallowedTools) > 0 {
-		args = append(args, "--disallowedTools", strings.Join(c.DisallowedTools, ","))
-	}
-	if strings.TrimSpace(c.OutputStylePath) != "" {
-		args = append(args, "--settings", fmt.Sprintf(`{"outputStyle":"%s"}`, strings.TrimSpace(c.OutputStylePath)))
-	}
+	args := c.args(systemPrompt, "")
 
 	log.Printf("[%s] starting claude CLI (model=%s, effort=%s, prompt_len=%d)", label, c.Model, c.Effort, len(prompt))
 	started := time.Now()
 
-	cmd := exec.CommandContext(ctx, bin, args...)
-	// The CLI's tools run in its process group, so a cancel or a timeout
-	// stops a build the agent started through its shell, not only the CLI.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.Stdin = strings.NewReader(prompt)
-	if c.Dir != "" {
-		cmd.Dir = c.Dir
-	}
-	if len(c.Env) > 0 {
-		cmd.Env = append(os.Environ(), c.Env...)
-	}
-	if c.PrepareCommand != nil {
-		if err := c.PrepareCommand(ctx, cmd); err != nil {
-			return "", fmt.Errorf("%s: prepare claude command: %w", label, err)
-		}
+	cmd, err := c.command(ctx, bin, args, prompt)
+	if err != nil {
+		return "", fmt.Errorf("%s: prepare claude command: %w", label, err)
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -192,6 +152,98 @@ func (c *Client) Generate(ctx context.Context, prompt, systemPrompt string) (str
 		return "", fmt.Errorf("%s: claude returned empty response after %s", label, elapsed)
 	}
 	return result, nil
+}
+
+// label is the client's log label.
+func (c *Client) label() string {
+	if c.Label == "" {
+		return "claudellm"
+	}
+	return c.Label
+}
+
+// executable is the CLI to run: Bin when set, else the one FindExecutable finds.
+func (c *Client) executable() (string, error) {
+	if b := strings.TrimSpace(c.Bin); b != "" {
+		return b, nil
+	}
+	return FindExecutable()
+}
+
+// args is the CLI's argv for one run. The prompt goes in on stdin, not argv:
+// a job prompt carrying a full item feed can run to megabytes, past the OS
+// ARG_MAX, and `claude -p` with no positional prompt reads it from stdin.
+// resume, when set, continues that session.
+func (c *Client) args(systemPrompt, resume string) []string {
+	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"}
+	if c.Model != "" {
+		args = append(args, "--model", c.Model)
+	}
+	if c.Effort != "" {
+		args = append(args, "--effort", c.Effort)
+	}
+	if strings.TrimSpace(systemPrompt) != "" {
+		args = append(args, "--system-prompt", strings.TrimSpace(systemPrompt))
+	}
+	if strings.TrimSpace(c.MCPConfigPath) != "" {
+		args = append(args, "--mcp-config", strings.TrimSpace(c.MCPConfigPath))
+	}
+	if c.StrictMCPConfig {
+		args = append(args, "--strict-mcp-config")
+	}
+	if strings.TrimSpace(c.AllowedTools) != "" {
+		args = append(args, "--allowedTools", strings.TrimSpace(c.AllowedTools))
+	}
+	if c.Tools != nil {
+		toolsArg := ""
+		if len(c.Tools) > 0 {
+			toolsArg = strings.Join(c.Tools, ",")
+		}
+		args = append(args, "--tools", toolsArg)
+	}
+	if len(c.DisallowedTools) > 0 {
+		args = append(args, "--disallowedTools", strings.Join(c.DisallowedTools, ","))
+	}
+	if strings.TrimSpace(c.OutputStylePath) != "" {
+		args = append(args, "--settings", fmt.Sprintf(`{"outputStyle":"%s"}`, strings.TrimSpace(c.OutputStylePath)))
+	}
+	if s := strings.TrimSpace(c.SettingSources); s != "" {
+		args = append(args, "--setting-sources", s)
+	}
+	for _, d := range c.AddDirs {
+		if d = strings.TrimSpace(d); d != "" {
+			args = append(args, "--add-dir", d)
+		}
+	}
+	if r := strings.TrimSpace(resume); r != "" {
+		args = append(args, "--resume", r)
+	}
+	return args
+}
+
+// command is the CLI process for one run, not yet started.
+func (c *Client) command(ctx context.Context, bin string, args []string, prompt string) (*exec.Cmd, error) {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	// The CLI's tools run in its process group, so a cancel or a timeout
+	// stops a build the agent started through its shell, not only the CLI.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.Stdin = strings.NewReader(prompt)
+	if c.Dir != "" {
+		cmd.Dir = c.Dir
+	}
+	switch {
+	case c.Environ != nil:
+		cmd.Env = append(slices.Clone(c.Environ), c.Env...)
+	case len(c.Env) > 0:
+		cmd.Env = append(os.Environ(), c.Env...)
+	}
+	if c.PrepareCommand != nil {
+		if err := c.PrepareCommand(ctx, cmd); err != nil {
+			return nil, err
+		}
+	}
+	return cmd, nil
 }
 
 // logStreamEvent logs interesting stream events for visibility.
