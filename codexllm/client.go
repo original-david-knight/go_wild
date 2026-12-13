@@ -74,6 +74,17 @@ type Client struct {
 	Label           string        // optional label for log lines (e.g. "planner", "synthesizer")
 	Dir             string        // optional working directory for the codex process ("" = inherit)
 	Env             []string      // optional extra KEY=VALUE pairs appended to the inherited environment
+	// Bin, Environ, AddDirs, and IgnoreUserConfig are read by Stream only.
+	// Bin is the CLI to run; "" finds codex in PATH.
+	Bin string
+	// Environ, when not nil, is the whole environment the CLI starts from in
+	// place of the inherited one; Env is appended to it.
+	Environ []string
+	// AddDirs are extra writable directories (--add-dir) for a new thread.
+	AddDirs []string
+	// IgnoreUserConfig skips $CODEX_HOME/config.toml (its MCP servers,
+	// default model, and features); auth still comes from CODEX_HOME.
+	IgnoreUserConfig bool
 	// PrepareCommand can place the CLI in a caller-owned process scope before
 	// it starts. It must leave the configured cancellation behavior intact.
 	PrepareCommand func(context.Context, *exec.Cmd) error
