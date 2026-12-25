@@ -41,6 +41,12 @@ type Client struct {
 	// "project,local" leaves out the user's own settings, hooks, plugins,
 	// and skills. "" loads every source.
 	SettingSources string
+	// PermissionMode is the CLI's --permission-mode. "dontAsk" refuses every
+	// tool that AllowedTools does not name. "" skips permission checks.
+	PermissionMode string
+	// Settings is a settings file, or settings as JSON, for this run
+	// (--settings). It replaces the settings OutputStylePath would pass.
+	Settings string
 	// PrepareCommand can place the CLI in a caller-owned process scope before
 	// it starts. It must leave the configured cancellation behavior intact.
 	PrepareCommand func(context.Context, *exec.Cmd) error
@@ -175,7 +181,12 @@ func (c *Client) executable() (string, error) {
 // ARG_MAX, and `claude -p` with no positional prompt reads it from stdin.
 // resume, when set, continues that session.
 func (c *Client) args(systemPrompt, resume string) []string {
-	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"}
+	args := []string{"-p", "--output-format", "stream-json", "--verbose"}
+	if m := strings.TrimSpace(c.PermissionMode); m != "" {
+		args = append(args, "--permission-mode", m)
+	} else {
+		args = append(args, "--dangerously-skip-permissions")
+	}
 	if c.Model != "" {
 		args = append(args, "--model", c.Model)
 	}
@@ -204,7 +215,9 @@ func (c *Client) args(systemPrompt, resume string) []string {
 	if len(c.DisallowedTools) > 0 {
 		args = append(args, "--disallowedTools", strings.Join(c.DisallowedTools, ","))
 	}
-	if strings.TrimSpace(c.OutputStylePath) != "" {
+	if set := strings.TrimSpace(c.Settings); set != "" {
+		args = append(args, "--settings", set)
+	} else if strings.TrimSpace(c.OutputStylePath) != "" {
 		args = append(args, "--settings", fmt.Sprintf(`{"outputStyle":"%s"}`, strings.TrimSpace(c.OutputStylePath)))
 	}
 	if s := strings.TrimSpace(c.SettingSources); s != "" {

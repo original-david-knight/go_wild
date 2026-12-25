@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -262,5 +263,21 @@ func TestStreamFailure(t *testing.T) {
 				t.Fatalf("streamFailure() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestArgsPermissionModeReplacesSkippingPermissions(t *testing.T) {
+	plain := (&Client{}).args("", "")
+	if !slices.Contains(plain, "--dangerously-skip-permissions") || slices.Contains(plain, "--permission-mode") {
+		t.Errorf("default args = %q", plain)
+	}
+	args := (&Client{PermissionMode: "dontAsk", AllowedTools: "ToolSearch", Settings: `{"hooks":{}}`, OutputStylePath: "/x.md"}).args("", "")
+	if slices.Contains(args, "--dangerously-skip-permissions") {
+		t.Errorf("a permission mode must not skip permissions: %q", args)
+	}
+	for flag, want := range map[string]string{"--permission-mode": "dontAsk", "--settings": `{"hooks":{}}`} {
+		if i := slices.Index(args, flag); i < 0 || args[i+1] != want {
+			t.Errorf("%s in %q, want %q", flag, args, want)
+		}
 	}
 }
